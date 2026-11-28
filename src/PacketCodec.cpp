@@ -14,14 +14,30 @@ uint16_t crc16ccitt(const char* s) {
   return crc;
 }
 bool encodePacket(const RadioPacket& p, char* out, size_t len) {
-  char body[96];
-  int n = snprintf(body, sizeof(body), "EEWS1,%s,%u,%lu,%lu,%lu,%lu,%lu",
-                         p.kind, static_cast<unsigned>(p.nodeId),
-                         static_cast<unsigned long>(p.bootId),
-                         static_cast<unsigned long>(p.sequence),
-                         static_cast<unsigned long>(p.deviceMs),
-                         static_cast<unsigned long>(p.a),
-                         static_cast<unsigned long>(p.b));
+  char body[112];
+  int n;
+  if (strcmp(p.kind, "TM") == 0) {
+    n = snprintf(body, sizeof(body), "EEWS1,TM,%u,%lu,%lu,%lu,%lu,%lu,%ld,%ld,%ld,%lu,%u",
+                 static_cast<unsigned>(p.nodeId),
+                 static_cast<unsigned long>(p.bootId),
+                 static_cast<unsigned long>(p.sequence),
+                 static_cast<unsigned long>(p.deviceMs),
+                 static_cast<unsigned long>(p.a),
+                 static_cast<unsigned long>(p.b),
+                 static_cast<long>(p.xMg),
+                 static_cast<long>(p.yMg),
+                 static_cast<long>(p.zMg),
+                 static_cast<unsigned long>(p.batteryMv),
+                 static_cast<unsigned>(p.sensorOk));
+  } else {
+    n = snprintf(body, sizeof(body), "EEWS1,%s,%u,%lu,%lu,%lu,%lu,%lu",
+                 p.kind, static_cast<unsigned>(p.nodeId),
+                 static_cast<unsigned long>(p.bootId),
+                 static_cast<unsigned long>(p.sequence),
+                 static_cast<unsigned long>(p.deviceMs),
+                 static_cast<unsigned long>(p.a),
+                 static_cast<unsigned long>(p.b));
+  }
   if (n < 0 || static_cast<size_t>(n) >= sizeof(body)) return false;
   n = snprintf(out, len, "%s,%04X\n", body, crc16ccitt(body));
   return n > 0 && static_cast<size_t>(n) < len;
@@ -35,6 +51,15 @@ static bool parseU32(const char* s, uint32_t& value) {
   value = static_cast<uint32_t>(v);
   return true;
 }
+static bool parseI32(const char* s, int32_t& value) {
+  if (!s || !*s || *s == '+') return false;
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = strtol(s, &end, 10);
+  if (*end != '\0' || errno == ERANGE || parsed < INT32_MIN || parsed > INT32_MAX) return false;
+  value = static_cast<int32_t>(parsed);
+  return true;
+}
 bool decodePacket(const char* input, RadioPacket& p) {
   if (!input || strlen(input) >= 128) return false;
   char buf[128]; strncpy(buf, input, sizeof(buf)-1); buf[sizeof(buf)-1] = 0;
@@ -46,13 +71,17 @@ bool decodePacket(const char* input, RadioPacket& p) {
   const unsigned long declaredCrc = strtoul(lastComma, &end, 16);
   if (*end != 0 || declaredCrc > 65535UL || declaredCrc != crc16ccitt(buf)) return false;
   char* save = nullptr;
-  const char* tok[8] = {0};
-  for (int i=0; i<8; ++i) {
-    tok[i] = strtok_r(i == 0 ? buf : nullptr, ",", &save);
-    if (!tok[i]) return false;
+  const char* tok[14] = {0};
+  int tokenCount = 0;
+  while (tokenCount < 14 && (tok[tokenCount] = strtok_r(tokenCount == 0 ? buf : nullptr, ",", &save))) {
+    ++tokenCount;
   }
-  if (strtok_r(nullptr, ",", &save) != nullptr || strcmp(tok[0], "EEWS1") != 0) return false;
-  if (strcmp(tok[1], "EV") && strcmp(tok[1], "TEST") && strcmp(tok[1], "HB")) return false;
+  if ((tokenCount != 8 && tokenCount != 13) || strtok_r(nullptr, ",", &save) != nullptr) return false;
+  if (strcmp(tok[0], "EEWS1") != 0) return false;
+  const bool telemetry = strcmp(tok[1], "TM") == 0;
+  if (!telemetry && strcmp(tok[1], "EV") && strcmp(tok[1], "TEST") && strcmp(tok[1], "HB")) return false;
+  if ((telemetry && tokenCount != 13) || (!telemetry && tokenCount != 8)) return false;
+
   uint32_t id, boot, seq, ms, a, b;
   if (!parseU32(tok[2], id) || id > 65535 || id == 0 ||
       !parseU32(tok[3], boot) || !parseU32(tok[4], seq) ||
@@ -60,6 +89,17 @@ bool decodePacket(const char* input, RadioPacket& p) {
   strncpy(p.kind, tok[1], 4); p.kind[4] = 0;
   p.nodeId = static_cast<uint16_t>(id);
   p.bootId = boot; p.sequence = seq; p.deviceMs = ms; p.a = a; p.b = b;
+  if (telemetry) {
+    uint32_t battery, sensorOk;
+    if (!parseI32(tok[8], p.xMg) || !parseI32(tok[9], p.yMg) ||
+        !parseI32(tok[10], p.zMg) || !parseU32(tok[11], battery) ||
+        !parseU32(tok[12], sensorOk) || sensorOk > 1 ||
+        p.xMg < -16000 || p.xMg > 16000 ||
+        p.yMg < -16000 || p.yMg > 16000 ||
+        p.zMg < -16000 || p.zMg > 16000) return false;
+    p.batteryMv = battery;
+    p.sensorOk = static_cast<uint8_t>(sensorOk);
+  }
   return true;
 }
 

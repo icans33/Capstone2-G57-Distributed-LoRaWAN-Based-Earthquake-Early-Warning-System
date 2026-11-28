@@ -18,23 +18,175 @@ RadioLink radio;
 AlertLogic alerts(Cfg::kRequiredOuterNodes);
 BatteryMonitor battery;
 AudioPlayer audio;
+HardwareSerial gatewaySerial(1);
 
 bool sensorOk = false, radioOk = false, csvOn = true;
 uint32_t bootId = 0, packetSeq = 0, sampleCount = 0, sensorErrors = 0;
 uint32_t lastSampleUs = 0, lastHeartbeat = 0, lastHealth = 0;
+uint32_t latestSampleMs = 0;
 uint32_t lastDetectionMs = 0;
 uint32_t eventPgaMg = 0;
 int csvDecimation = Cfg::kCsvDecimationDefault;
 RadioPacket repeatingEvent;
 int repeatsLeft = 0;
 uint32_t lastRetryMs = 0;
+uint32_t lastRadioTelemetry = 0, lastGatewayTelemetry = 0, gatewayTelemetrySeq = 0;
 char command[96] = {0};
 uint8_t commandLen = 0;
+
+struct OuterTelemetry {
+  uint16_t nodeId = 0;
+  uint32_t sequence = 0, deviceMs = 0, receivedMs = 0;
+  int32_t xMg = 0, yMg = 0, zMg = 0;
+  uint32_t pgaMg = 0, staLta100 = 0, batteryMv = 0;
+  uint32_t forwardedSequence = 0;
+  bool sensorOk = false;
+};
+OuterTelemetry outerTelemetry[8];
+Eews::Accel latestAccel{};
+Eews::MotionResult latestMotion{};
+bool haveLatestMotion = false;
+size_t outerForwardIndex = 0;
 
 static uint32_t clampU32(float x) {
   if (x <= 0) return 0;
   if (x > 4294967000.0f) return 4294967000UL;
   return static_cast<uint32_t>(x + 0.5f);
+}
+static int32_t clampI32(float x) {
+  if (x < -16000.0f) return -16000;
+  if (x > 16000.0f) return 16000;
+  return static_cast<int32_t>(x >= 0 ? x + 0.5f : x - 0.5f);
+}
+static OuterTelemetry* findOuterTelemetry(uint16_t nodeId) {
+  for (auto& item : outerTelemetry) if (item.nodeId == nodeId) return &item;
+  for (auto& item : outerTelemetry) if (item.nodeId == 0) {
+    item.nodeId = nodeId;
+    return &item;
+  }
+  return nullptr;
+}
+static void rememberOuterTelemetry(const RadioPacket& packet) {
+  OuterTelemetry* item = findOuterTelemetry(packet.nodeId);
+  if (!item) return;
+  item->sequence = packet.sequence;
+  item->deviceMs = packet.deviceMs;
+  item->receivedMs = millis();
+  item->xMg = packet.xMg;
+  item->yMg = packet.yMg;
+  item->zMg = packet.zMg;
+  item->pgaMg = packet.a;
+  item->staLta100 = packet.b;
+  item->batteryMv = packet.batteryMv;
+  item->sensorOk = packet.sensorOk != 0;
+}
+static bool sendGatewayLine(const char* line, size_t length) {
+  if (gatewaySerial.availableForWrite() < static_cast<int>(length)) return false;
+  gatewaySerial.write(reinterpret_cast<const uint8_t*>(line), length);
+  return true;
+}
+static void publishInnerStatus(uint32_t now, bool sensorReady, const Eews::Accel& accelReading,
+                               const Eews::MotionResult& motion) {
+  char line[512];
+  const bool alarm = alerts.active(now);
+  const bool pending = alerts.pending();
+  const char* state = alarm ? "ALARM" : pending ? "PENDING" : "NORMAL";
+  int length;
+  if (sensorReady) {
+    length = snprintf(line, sizeof(line),
+        "{\"version\":1,\"type\":\"inner_status\",\"role\":\"INNER\",\"node_id\":\"INNER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
+        "\"seismic\":{\"acc_x_g\":%.5f,\"acc_y_g\":%.5f,\"acc_z_g\":%.5f,\"pga_g\":%.3f,\"sta_lta\":%.2f},"
+        "\"power\":{\"battery_mv\":%lu},\"status\":{\"system_state\":\"%s\",\"sensor_ok\":true,\"radio_ok\":%s,"
+        "\"alert_active\":%s,\"pending_alert\":%s,\"pending_outer_nodes\":%u,\"online_outer_nodes\":%u,"
+        "\"actuators_enabled\":%s,\"outputs\":{\"siren_cmd\":%s,\"gas_cutoff_cmd\":%s,\"elevator_cmd\":%s,\"audio_cmd\":false}},"
+        "\"communication\":{}}\n",
+        Cfg::kNodeId, static_cast<unsigned long>(++gatewayTelemetrySeq),
+        static_cast<unsigned long>(now), accelReading.x, accelReading.y, accelReading.z,
+        motion.peakHorizontalMg / 1000.0f, motion.staLta,
+        static_cast<unsigned long>(battery.millivolts()), state, radioOk ? "true" : "false",
+        alarm ? "true" : "false", pending ? "true" : "false", alerts.pendingCount(),
+        alerts.onlineCount(now, Cfg::kNodeTimeoutMs), Cfg::kActuatorsEnabled ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false");
+  } else {
+    length = snprintf(line, sizeof(line),
+        "{\"version\":1,\"type\":\"inner_status\",\"role\":\"INNER\",\"node_id\":\"INNER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
+        "\"seismic\":null,\"power\":{\"battery_mv\":%lu},\"status\":{\"system_state\":\"%s\",\"sensor_ok\":false,\"radio_ok\":%s,"
+        "\"alert_active\":%s,\"pending_alert\":%s,\"pending_outer_nodes\":%u,\"online_outer_nodes\":%u,"
+        "\"actuators_enabled\":%s,\"outputs\":{\"siren_cmd\":%s,\"gas_cutoff_cmd\":%s,\"elevator_cmd\":%s,\"audio_cmd\":false}},"
+        "\"communication\":{}}\n",
+        Cfg::kNodeId, static_cast<unsigned long>(++gatewayTelemetrySeq),
+        static_cast<unsigned long>(now), static_cast<unsigned long>(battery.millivolts()),
+        state, radioOk ? "true" : "false", alarm ? "true" : "false",
+        pending ? "true" : "false", alerts.pendingCount(),
+        alerts.onlineCount(now, Cfg::kNodeTimeoutMs), Cfg::kActuatorsEnabled ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false",
+        Cfg::kActuatorsEnabled && alarm ? "true" : "false");
+  }
+  if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
+    if (!sendGatewayLine(line, static_cast<size_t>(length)))
+      Serial.println("LOG,gateway_uart,tx_buffer_full;telemetry_skipped");
+  }
+}
+static void publishOuterTelemetry(uint32_t now) {
+  for (size_t offset = 0; offset < 8; ++offset) {
+    const size_t index = (outerForwardIndex + offset) % 8;
+    OuterTelemetry& item = outerTelemetry[index];
+    if (item.nodeId == 0 || item.forwardedSequence == item.sequence ||
+        (uint32_t)(now - item.receivedMs) >= Cfg::kNodeTimeoutMs) continue;
+    char line[384];
+    int length;
+    if (item.sensorOk) {
+      length = snprintf(line, sizeof(line),
+          "{\"version\":1,\"type\":\"outer_telemetry\",\"role\":\"OUTER\",\"node_id\":\"OUTER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
+          "\"seismic\":{\"acc_x_g\":%.3f,\"acc_y_g\":%.3f,\"acc_z_g\":%.3f,\"pga_g\":%.3f,\"sta_lta\":%.2f},"
+          "\"power\":{\"battery_mv\":%lu},\"status\":{\"sensor_ok\":true,\"radio_ok\":true},"
+          "\"communication\":{\"link_received_ms\":%lu,\"rssi_dbm\":null}}\n",
+          item.nodeId, static_cast<unsigned long>(item.sequence), static_cast<unsigned long>(item.deviceMs),
+          item.xMg / 1000.0f, item.yMg / 1000.0f, item.zMg / 1000.0f,
+          item.pgaMg / 1000.0f, item.staLta100 / 100.0f,
+          static_cast<unsigned long>(item.batteryMv), static_cast<unsigned long>(item.receivedMs));
+    } else {
+      length = snprintf(line, sizeof(line),
+          "{\"version\":1,\"type\":\"outer_telemetry\",\"role\":\"OUTER\",\"node_id\":\"OUTER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
+          "\"seismic\":null,\"power\":{\"battery_mv\":%lu},\"status\":{\"sensor_ok\":false,\"radio_ok\":true},"
+          "\"communication\":{\"link_received_ms\":%lu,\"rssi_dbm\":null}}\n",
+          item.nodeId, static_cast<unsigned long>(item.sequence), static_cast<unsigned long>(item.deviceMs),
+          static_cast<unsigned long>(item.batteryMv), static_cast<unsigned long>(item.receivedMs));
+    }
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line) &&
+        sendGatewayLine(line, static_cast<size_t>(length))) {
+      item.forwardedSequence = item.sequence;
+      outerForwardIndex = (index + 1) % 8;
+    } else if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
+      Serial.println("LOG,gateway_uart,tx_buffer_full;outer_telemetry_queued");
+    }
+    return;
+  }
+}
+static void issueRadioTelemetry(uint32_t now) {
+  if (!Cfg::kOuter || !radioOk || !Cfg::kRfTxEnabled || repeatsLeft > 0 ||
+      (uint32_t)(now - lastRadioTelemetry) < Cfg::kRadioTelemetryMs) return;
+  lastRadioTelemetry = now;
+  RadioPacket packet;
+  strncpy(packet.kind, "TM", sizeof(packet.kind) - 1);
+  packet.nodeId = Cfg::kNodeId;
+  packet.bootId = bootId;
+  packet.sequence = ++packetSeq;
+  packet.deviceMs = now;
+  const bool sampleFresh = haveLatestMotion && (uint32_t)(now - latestSampleMs) < 2000;
+  packet.a = sampleFresh ? clampU32(latestMotion.peakHorizontalMg) : 0;
+  packet.b = sampleFresh ? clampU32(latestMotion.staLta * 100.0f) : 0;
+  packet.xMg = sampleFresh ? clampI32(latestAccel.x * 1000.0f) : 0;
+  packet.yMg = sampleFresh ? clampI32(latestAccel.y * 1000.0f) : 0;
+  packet.zMg = sampleFresh ? clampI32(latestAccel.z * 1000.0f) : 0;
+  packet.batteryMv = battery.millivolts();
+  packet.sensorOk = sampleFresh ? 1 : 0;
+  if (radio.send(packet)) {
+    Serial.printf("LOG,radio,telemetry_seq=%lu\n", static_cast<unsigned long>(packet.sequence));
+  }
 }
 static void setOutput(int pin, bool active) {
   const int level = (active == Cfg::kRelayActiveLow) ? LOW : HIGH;
@@ -84,6 +236,10 @@ void doSample() {
   Eews::Accel a;
   if (!accel.read(a)) { ++sensorErrors; return; }
   const auto r = detector.update(a);
+  latestAccel = a;
+  latestMotion = r;
+  haveLatestMotion = true;
+  latestSampleMs = millis();
   ++sampleCount;
   if (csvOn && sampleCount % csvDecimation == 0) {
     // Floating-point PGA/MMI is a horizontal acceleration proxy; see README.
@@ -110,6 +266,10 @@ void doSample() {
 void onPacket(const RadioPacket& p) {
   if (!Cfg::kInner) return;
   auto result = alerts.ingest(p, millis(), Cfg::kDemoCommands);
+  if (strcmp(p.kind, "TM") == 0 &&
+      result != AlertLogic::Outcome::Ignored && result != AlertLogic::Outcome::Duplicate) {
+    rememberOuterTelemetry(p);
+  }
   const char* label = "IGNORED";
   switch (result) {
     case AlertLogic::Outcome::Ignored: break;
@@ -181,6 +341,10 @@ void setup() {
   const int pins[] = {Cfg::kSirenRelay, Cfg::kGasRelay, Cfg::kLiftRelay};
   for (int pin : pins) { digitalWrite(pin, Cfg::kRelayActiveLow ? HIGH : LOW); pinMode(pin, OUTPUT); }
   Serial.begin(Cfg::kConsoleBaud);
+  if (Cfg::kInner) {
+    gatewaySerial.setTxBufferSize(512);
+    gatewaySerial.begin(115200, SERIAL_8N1, -1, Cfg::kGatewayTx);
+  }
   delay(300);
   // BootId changes with each reboot (within limits of esp_random()).
   bootId = esp_random();
@@ -195,6 +359,7 @@ void setup() {
   radioOk = radio.begin();
   Serial.printf("LOG,radio,e220=%s;mode=0;UART=9600;RF_settings_must_match_externally\n", radioOk?"aux_ready":"aux_not_ready");
   if (Cfg::kInner && Cfg::kAudioEnabled) Serial.printf("LOG,audio,littlefs=%s\n", audio.begin()?"ok":"unavailable");
+  if (Cfg::kInner) Serial.printf("LOG,gateway_uart,tx_gpio=%d;baud=115200;format=JSONL-v1\n", Cfg::kGatewayTx);
   Serial.println("LOG,csv_header,DATA,node_id,device_ms,ax_g,ay_g,az_g,motion_mg,horizontal_mg,sta_lta,pga_proxy_mg,mmi_proxy,warm");
   lastSampleUs = micros(); lastHeartbeat = millis(); lastHealth = millis();
   printHelp();
@@ -226,6 +391,12 @@ void loop() {
     if ((uint32_t)(now-lastHeartbeat) >= Cfg::kHeartbeatMs) {
       lastHeartbeat = now; issueHeartbeat();
     }
+    issueRadioTelemetry(now);
+  } else if ((uint32_t)(now - lastGatewayTelemetry) >= Cfg::kTelemetryMs) {
+    lastGatewayTelemetry = now;
+    const bool sampleFresh = haveLatestMotion && (uint32_t)(now - latestSampleMs) < 2000;
+    publishInnerStatus(now, sensorOk && sampleFresh, latestAccel, latestMotion);
+    publishOuterTelemetry(now);
   }
   const uint32_t currentUs = micros();
   if ((uint32_t)(currentUs-lastSampleUs) >= Cfg::kSamplePeriodUs) {

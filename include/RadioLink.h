@@ -3,13 +3,18 @@
 #include <stddef.h>
 
 struct RadioPacket {
-  char kind[5] = {0}; // EV, HB, TEST
+  char kind[5] = {0}; // EV, HB, TEST, TM
   uint16_t nodeId = 0;
   uint32_t bootId = 0;
   uint32_t sequence = 0;
   uint32_t deviceMs = 0;
   uint32_t a = 0;    // EV/TEST: horizontal peak mg; HB: battery mV
   uint32_t b = 0;    // EV/TEST: STA/LTA * 100; HB: sensor health bits
+  int32_t xMg = 0;   // TM only: raw sensor axes in mg, including gravity
+  int32_t yMg = 0;
+  int32_t zMg = 0;
+  uint32_t batteryMv = 0; // TM only
+  uint8_t sensorOk = 0;   // TM only
 };
 
 uint16_t crc16ccitt(const char* text);

@@ -42,6 +42,7 @@ constexpr int kLoraRx = 16, kLoraTx = 17;
 constexpr int kLoraM0 = 4, kLoraM1 = 5, kLoraAux = 18;
 constexpr int kSirenRelay = 26, kGasRelay = 27, kLiftRelay = 14;
 constexpr int kAudioDac = 25;
+constexpr int kGatewayTx = 32; // Inner UART1 TX -> Gateway GPIO25 RX; verify board wiring before power-up
 constexpr int kBatteryAdc = 34;
 constexpr bool kRelayActiveLow = true; // most LOW-trigger opto relay modules
 
@@ -53,7 +54,8 @@ constexpr uint16_t kSampleHz = 100;       // sensor ODR must match this
 constexpr uint32_t kSamplePeriodUs = 1000000UL / kSampleHz;
 constexpr uint32_t kHeartbeatMs = 300000; // conservative 5min; verify regulatory RF duty cycle
 constexpr uint32_t kTelemetryMs = 1000;
-constexpr uint32_t kNodeTimeoutMs = 900000;
+constexpr uint32_t kRadioTelemetryMs = 5000; // Candidate interval; verify E220 airtime and local RF rules
+constexpr uint32_t kNodeTimeoutMs = 15000; // telemetry sent every 5s; stale after three missed summaries
 constexpr uint32_t kEventConfirmationMs = 8000;
 constexpr uint32_t kAlarmHoldMs = 12000;
 constexpr uint32_t kEventCooldownMs = 12000;

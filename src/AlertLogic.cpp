@@ -33,8 +33,9 @@ AlertLogic::Outcome AlertLogic::ingest(const RadioPacket& p, uint32_t now, bool 
   if (p.nodeId < 100 || p.nodeId >= 200) return Outcome::Ignored; // only outer 100..199
   const bool isEvent = strcmp(p.kind, "EV") == 0;
   const bool isTest = strcmp(p.kind, "TEST") == 0;
+  const bool isTelemetry = strcmp(p.kind, "TM") == 0;
   if (isTest && !allowTests) return Outcome::Ignored;
-  if (!isEvent && !isTest && strcmp(p.kind, "HB") != 0) return Outcome::Ignored;
+  if (!isEvent && !isTest && !isTelemetry && strcmp(p.kind, "HB") != 0) return Outcome::Ignored;
   SourceState* s = get(p.nodeId);
   if (!s) return Outcome::Ignored;
   if (s->seen && s->bootId == p.bootId && s->lastSeq == p.sequence &&
