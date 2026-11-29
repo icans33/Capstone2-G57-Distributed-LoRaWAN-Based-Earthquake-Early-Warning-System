@@ -15,6 +15,9 @@ struct RadioPacket {
   int32_t zMg = 0;
   uint32_t batteryMv = 0; // TM only
   uint8_t sensorOk = 0;   // TM only
+  uint32_t telemetrySeq = 0;
+  bool hasTelemetrySeq = false;
+  int16_t rssiDbm = 0;   // Receiver metadata; zero means unavailable.
 };
 
 uint16_t crc16ccitt(const char* text);
@@ -31,4 +34,7 @@ class RadioLink {
   char buffer_[128] = {0};
   uint8_t used_ = 0;
   uint32_t invalidFrames_ = 0;
+  bool waitingForRssi_ = false;
+  uint32_t rssiWaitMs_ = 0;
+  RadioPacket pending_;
 };

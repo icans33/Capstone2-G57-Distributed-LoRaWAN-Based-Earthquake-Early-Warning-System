@@ -39,6 +39,11 @@ bool encodePacket(const RadioPacket& p, char* out, size_t len) {
                  static_cast<unsigned long>(p.b));
   }
   if (n < 0 || static_cast<size_t>(n) >= sizeof(body)) return false;
+  if (strcmp(p.kind, "TM") == 0 && p.hasTelemetrySeq) {
+    const int extra = snprintf(body + n, sizeof(body) - n, ",%lu",
+                               static_cast<unsigned long>(p.telemetrySeq));
+    if (extra < 0 || static_cast<size_t>(extra) >= sizeof(body) - n) return false;
+  }
   n = snprintf(out, len, "%s,%04X\n", body, crc16ccitt(body));
   return n > 0 && static_cast<size_t>(n) < len;
 }
@@ -71,21 +76,22 @@ bool decodePacket(const char* input, RadioPacket& p) {
   const unsigned long declaredCrc = strtoul(lastComma, &end, 16);
   if (*end != 0 || declaredCrc > 65535UL || declaredCrc != crc16ccitt(buf)) return false;
   char* save = nullptr;
-  const char* tok[14] = {0};
+  const char* tok[15] = {0};
   int tokenCount = 0;
-  while (tokenCount < 14 && (tok[tokenCount] = strtok_r(tokenCount == 0 ? buf : nullptr, ",", &save))) {
+  while (tokenCount < 15 && (tok[tokenCount] = strtok_r(tokenCount == 0 ? buf : nullptr, ",", &save))) {
     ++tokenCount;
   }
-  if ((tokenCount != 8 && tokenCount != 13) || strtok_r(nullptr, ",", &save) != nullptr) return false;
+  if (tokenCount != 8 && tokenCount != 13 && tokenCount != 14) return false;
   if (strcmp(tok[0], "EEWS1") != 0) return false;
   const bool telemetry = strcmp(tok[1], "TM") == 0;
   if (!telemetry && strcmp(tok[1], "EV") && strcmp(tok[1], "TEST") && strcmp(tok[1], "HB")) return false;
-  if ((telemetry && tokenCount != 13) || (!telemetry && tokenCount != 8)) return false;
+  if ((telemetry && tokenCount == 8) || (!telemetry && tokenCount != 8)) return false;
 
   uint32_t id, boot, seq, ms, a, b;
   if (!parseU32(tok[2], id) || id > 65535 || id == 0 ||
       !parseU32(tok[3], boot) || !parseU32(tok[4], seq) ||
       !parseU32(tok[5], ms) || !parseU32(tok[6], a) || !parseU32(tok[7], b)) return false;
+  p = RadioPacket{};
   strncpy(p.kind, tok[1], 4); p.kind[4] = 0;
   p.nodeId = static_cast<uint16_t>(id);
   p.bootId = boot; p.sequence = seq; p.deviceMs = ms; p.a = a; p.b = b;
@@ -99,6 +105,8 @@ bool decodePacket(const char* input, RadioPacket& p) {
         p.zMg < -16000 || p.zMg > 16000) return false;
     p.batteryMv = battery;
     p.sensorOk = static_cast<uint8_t>(sensorOk);
+    p.hasTelemetrySeq = tokenCount == 14;
+    if (p.hasTelemetrySeq && !parseU32(tok[13], p.telemetrySeq)) return false;
   }
   return true;
 }

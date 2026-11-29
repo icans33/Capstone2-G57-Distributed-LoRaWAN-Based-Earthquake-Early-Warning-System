@@ -22,6 +22,7 @@ HardwareSerial gatewaySerial(1);
 
 bool sensorOk = false, radioOk = false, csvOn = true;
 uint32_t bootId = 0, packetSeq = 0, sampleCount = 0, sensorErrors = 0;
+uint32_t telemetrySent = 0;
 uint32_t lastSampleUs = 0, lastHeartbeat = 0, lastHealth = 0;
 uint32_t latestSampleMs = 0;
 uint32_t lastDetectionMs = 0;
@@ -39,7 +40,10 @@ struct OuterTelemetry {
   uint32_t sequence = 0, deviceMs = 0, receivedMs = 0;
   int32_t xMg = 0, yMg = 0, zMg = 0;
   uint32_t pgaMg = 0, staLta100 = 0, batteryMv = 0;
-  uint32_t forwardedSequence = 0;
+  uint32_t boot = 0, telemetrySeq = 0;
+  uint64_t packetsReceived = 0, packetsMissing = 0;
+  int16_t rssiDbm = 0;
+  bool awaitingForward = false;
   bool sensorOk = false;
 };
 OuterTelemetry outerTelemetry[8];
@@ -69,6 +73,22 @@ static OuterTelemetry* findOuterTelemetry(uint16_t nodeId) {
 static void rememberOuterTelemetry(const RadioPacket& packet) {
   OuterTelemetry* item = findOuterTelemetry(packet.nodeId);
   if (!item) return;
+  if (!packet.hasTelemetrySeq || item->boot != packet.bootId) {
+    item->packetsReceived = 0;
+    item->packetsMissing = 0;
+  }
+  if (packet.hasTelemetrySeq) {
+    if (item->packetsReceived != 0) {
+      const uint32_t step = packet.telemetrySeq - item->telemetrySeq;
+      if (step == 0 || step >= 0x80000000UL) return;
+      item->packetsMissing += step - 1;
+    }
+    ++item->packetsReceived;
+  }
+  item->boot = packet.bootId;
+  item->telemetrySeq = packet.telemetrySeq;
+  item->rssiDbm = packet.rssiDbm;
+  item->awaitingForward = true;
   item->sequence = packet.sequence;
   item->deviceMs = packet.deviceMs;
   item->receivedMs = millis();
@@ -134,31 +154,39 @@ static void publishOuterTelemetry(uint32_t now) {
   for (size_t offset = 0; offset < 8; ++offset) {
     const size_t index = (outerForwardIndex + offset) % 8;
     OuterTelemetry& item = outerTelemetry[index];
-    if (item.nodeId == 0 || item.forwardedSequence == item.sequence ||
+    if (item.nodeId == 0 || !item.awaitingForward ||
         (uint32_t)(now - item.receivedMs) >= Cfg::kNodeTimeoutMs) continue;
-    char line[384];
+    char line[513];
+    char rssi[8] = "null";
+    if (item.rssiDbm != 0) snprintf(rssi, sizeof(rssi), "%d", static_cast<int>(item.rssiDbm));
+    char link[160];
+    snprintf(link, sizeof(link),
+             "{\"link_received_ms\":%lu,\"rssi_dbm\":%s,\"packets_received\":%llu,\"packets_missing\":%llu}",
+             static_cast<unsigned long>(item.receivedMs), rssi,
+             static_cast<unsigned long long>(item.packetsReceived),
+             static_cast<unsigned long long>(item.packetsMissing));
     int length;
     if (item.sensorOk) {
       length = snprintf(line, sizeof(line),
           "{\"version\":1,\"type\":\"outer_telemetry\",\"role\":\"OUTER\",\"node_id\":\"OUTER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
           "\"seismic\":{\"acc_x_g\":%.3f,\"acc_y_g\":%.3f,\"acc_z_g\":%.3f,\"pga_g\":%.3f,\"sta_lta\":%.2f},"
           "\"power\":{\"battery_mv\":%lu},\"status\":{\"sensor_ok\":true,\"radio_ok\":true},"
-          "\"communication\":{\"link_received_ms\":%lu,\"rssi_dbm\":null}}\n",
+          "\"communication\":%s}\n",
           item.nodeId, static_cast<unsigned long>(item.sequence), static_cast<unsigned long>(item.deviceMs),
           item.xMg / 1000.0f, item.yMg / 1000.0f, item.zMg / 1000.0f,
           item.pgaMg / 1000.0f, item.staLta100 / 100.0f,
-          static_cast<unsigned long>(item.batteryMv), static_cast<unsigned long>(item.receivedMs));
+          static_cast<unsigned long>(item.batteryMv), link);
     } else {
       length = snprintf(line, sizeof(line),
           "{\"version\":1,\"type\":\"outer_telemetry\",\"role\":\"OUTER\",\"node_id\":\"OUTER_NODE_%u\",\"seq\":%lu,\"uptime_ms\":%lu,"
           "\"seismic\":null,\"power\":{\"battery_mv\":%lu},\"status\":{\"sensor_ok\":false,\"radio_ok\":true},"
-          "\"communication\":{\"link_received_ms\":%lu,\"rssi_dbm\":null}}\n",
+          "\"communication\":%s}\n",
           item.nodeId, static_cast<unsigned long>(item.sequence), static_cast<unsigned long>(item.deviceMs),
-          static_cast<unsigned long>(item.batteryMv), static_cast<unsigned long>(item.receivedMs));
+          static_cast<unsigned long>(item.batteryMv), link);
     }
     if (length > 0 && static_cast<size_t>(length) < sizeof(line) &&
         sendGatewayLine(line, static_cast<size_t>(length))) {
-      item.forwardedSequence = item.sequence;
+      item.awaitingForward = false;
       outerForwardIndex = (index + 1) % 8;
     } else if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
       Serial.println("LOG,gateway_uart,tx_buffer_full;outer_telemetry_queued");
@@ -184,7 +212,10 @@ static void issueRadioTelemetry(uint32_t now) {
   packet.zMg = sampleFresh ? clampI32(latestAccel.z * 1000.0f) : 0;
   packet.batteryMv = battery.millivolts();
   packet.sensorOk = sampleFresh ? 1 : 0;
+  packet.hasTelemetrySeq = true;
+  packet.telemetrySeq = telemetrySent + 1;
   if (radio.send(packet)) {
+    telemetrySent = packet.telemetrySeq;
     Serial.printf("LOG,radio,telemetry_seq=%lu\n", static_cast<unsigned long>(packet.sequence));
   }
 }
@@ -342,7 +373,7 @@ void setup() {
   for (int pin : pins) { digitalWrite(pin, Cfg::kRelayActiveLow ? HIGH : LOW); pinMode(pin, OUTPUT); }
   Serial.begin(Cfg::kConsoleBaud);
   if (Cfg::kInner) {
-    gatewaySerial.setTxBufferSize(512);
+    gatewaySerial.setTxBufferSize(2048);
     gatewaySerial.begin(115200, SERIAL_8N1, -1, Cfg::kGatewayTx);
   }
   delay(300);

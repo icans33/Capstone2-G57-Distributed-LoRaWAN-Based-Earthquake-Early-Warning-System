@@ -26,7 +26,18 @@ bool RadioLink::send(const RadioPacket& packet) {
   // This confirms UART buffering only, NOT RF delivery or remote receipt.
 }
 bool RadioLink::poll(RadioPacket& received) {
-  while (Serial2.available()) {
+  while (true) {
+    if (waitingForRssi_) {
+      const int raw = Serial2.read();
+      if (raw < 0 && millis() - rssiWaitMs_ < 25) return false;
+      waitingForRssi_ = false;
+      if (pending_.nodeId != 0) {
+        received = pending_;
+        if (raw >= 0) received.rssiDbm = raw - 256;
+        return true;
+      }
+    }
+    if (!Serial2.available()) return false;
     char ch = static_cast<char>(Serial2.read());
     if (ch == '\r') continue;
     if (ch == '\n') {
@@ -34,12 +45,17 @@ bool RadioLink::poll(RadioPacket& received) {
       bool valid = decodePacket(buffer_, received);
       if (!valid) ++invalidFrames_;
       used_ = 0;
-      if (valid) return true;
+      if (Cfg::kPacketRssi) {
+        pending_ = valid ? received : RadioPacket{};
+        waitingForRssi_ = true;
+        rssiWaitMs_ = millis();
+      } else if (valid) {
+        return true;
+      }
     } else if (ch >= 32 && ch <= 126 && used_ < sizeof(buffer_) - 1) {
       buffer_[used_++] = ch;
     } else {
       used_ = 0; ++invalidFrames_;
     }
   }
-  return false;
 }

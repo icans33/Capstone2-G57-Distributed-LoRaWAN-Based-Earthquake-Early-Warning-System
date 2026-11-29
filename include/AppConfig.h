@@ -24,8 +24,12 @@
 #endif
 
 namespace Cfg {
+#ifndef EEWS_E220_PACKET_RSSI
+#define EEWS_E220_PACKET_RSSI 0
+#endif
 constexpr bool kOuter = (EEWS_NODE_ROLE == 1);
 constexpr bool kInner = (EEWS_NODE_ROLE == 2);
+constexpr bool kPacketRssi = kInner && EEWS_E220_PACKET_RSSI;
 static_assert(kOuter || kInner, "Node role must be 1 (outer) or 2 (inner)");
 static_assert(EEWS_REQUIRED_OUTER_NODES >= 1 && EEWS_REQUIRED_OUTER_NODES <= 4,
               "Confirmation threshold must be 1..4");
