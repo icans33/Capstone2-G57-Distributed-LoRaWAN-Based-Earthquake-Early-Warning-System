@@ -101,13 +101,19 @@ static void rememberOuterTelemetry(const RadioPacket& packet) {
   item->sensorOk = packet.sensorOk != 0;
 }
 static bool sendGatewayLine(const char* line, size_t length) {
-  if (gatewaySerial.availableForWrite() < static_cast<int>(length)) return false;
-  gatewaySerial.write(reinterpret_cast<const uint8_t*>(line), length);
-  return true;
+    if (gatewaySerial.availableForWrite() < static_cast<int>(length))
+        return false;
+
+    const size_t written = gatewaySerial.write(
+        reinterpret_cast<const uint8_t*>(line),
+        length
+    );
+
+    return written == length;
 }
 static void publishInnerStatus(uint32_t now, bool sensorReady, const Eews::Accel& accelReading,
                                const Eews::MotionResult& motion) {
-  char line[512];
+  char line[1024];
   const bool alarm = alerts.active(now);
   const bool pending = alerts.pending();
   const char* state = alarm ? "ALARM" : pending ? "PENDING" : "NORMAL";
@@ -145,10 +151,33 @@ static void publishInnerStatus(uint32_t now, bool sensorReady, const Eews::Accel
         Cfg::kActuatorsEnabled && alarm ? "true" : "false",
         Cfg::kActuatorsEnabled && alarm ? "true" : "false");
   }
-  if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
-    if (!sendGatewayLine(line, static_cast<size_t>(length)))
-      Serial.println("LOG,gateway_uart,tx_buffer_full;telemetry_skipped");
-  }
+  if (length <= 0) {
+    Serial.println("LOG,gateway_uart,serialization_failed");
+    return;
+}
+
+if (static_cast<size_t>(length) >= sizeof(line)) {
+    Serial.printf(
+        "LOG,gateway_uart,frame_oversized;required=%d;capacity=%u\n",
+        length + 1,
+        static_cast<unsigned>(sizeof(line))
+    );
+    return;
+}
+
+if (!sendGatewayLine(line, static_cast<size_t>(length))) {
+    Serial.printf(
+        "LOG,gateway_uart,tx_buffer_full;length=%d;available=%d\n",
+        length,
+        gatewaySerial.availableForWrite()
+    );
+} else {
+    Serial.printf(
+        "LOG,gateway_uart,tx_ok;seq=%lu;bytes=%d\n",
+        static_cast<unsigned long>(gatewayTelemetrySeq),
+        length
+    );
+}
 }
 static void publishOuterTelemetry(uint32_t now) {
   for (size_t offset = 0; offset < 8; ++offset) {
@@ -156,7 +185,7 @@ static void publishOuterTelemetry(uint32_t now) {
     OuterTelemetry& item = outerTelemetry[index];
     if (item.nodeId == 0 || !item.awaitingForward ||
         (uint32_t)(now - item.receivedMs) >= Cfg::kNodeTimeoutMs) continue;
-    char line[513];
+    char line[1024];
     char rssi[8] = "null";
     if (item.rssiDbm != 0) snprintf(rssi, sizeof(rssi), "%d", static_cast<int>(item.rssiDbm));
     char link[160];
