@@ -39,12 +39,6 @@ bool encodePacket(const RadioPacket& p, char* out, size_t len) {
                  static_cast<unsigned long>(p.b));
   }
   if (n < 0 || static_cast<size_t>(n) >= sizeof(body)) return false;
-  if (!strcmp(p.kind, "ACK")) {
-    const int extra = snprintf(body+n, sizeof(body)-n, ",%lu,%lu,%lu",
-      (unsigned long)p.unique, (unsigned long)p.duplicates, (unsigned long)p.reordered);
-    if (extra < 0 || (size_t)extra >= sizeof(body)-n) return false;
-    n += extra;
-  }
   if (strcmp(p.kind, "TM") == 0 && p.hasTelemetrySeq) {
     const int extra = snprintf(body + n, sizeof(body) - n, ",%lu",
                                static_cast<unsigned long>(p.telemetrySeq));
@@ -87,13 +81,11 @@ bool decodePacket(const char* input, RadioPacket& p) {
   while (tokenCount < 15 && (tok[tokenCount] = strtok_r(tokenCount == 0 ? buf : nullptr, ",", &save))) {
     ++tokenCount;
   }
-  if (tokenCount != 8 && tokenCount != 11 && tokenCount != 13 && tokenCount != 14) return false;
+  if (tokenCount != 8 && tokenCount != 13 && tokenCount != 14) return false;
   if (strcmp(tok[0], "EEWS1") != 0) return false;
   const bool telemetry = strcmp(tok[1], "TM") == 0;
-  const bool ack = !strcmp(tok[1], "ACK");
-  const bool ping = !strcmp(tok[1], "PING");
-  if (!ack && !ping && !telemetry && strcmp(tok[1], "EV") && strcmp(tok[1], "TEST") && strcmp(tok[1], "HB")) return false;
-  if (telemetry ? tokenCount < 13 : tokenCount != (ack ? 11 : 8)) return false;
+  if (!telemetry && strcmp(tok[1], "EV") && strcmp(tok[1], "TEST") && strcmp(tok[1], "HB")) return false;
+  if ((telemetry && tokenCount == 8) || (!telemetry && tokenCount != 8)) return false;
 
   uint32_t id, boot, seq, ms, a, b;
   if (!parseU32(tok[2], id) || id > 65535 || id == 0 ||
@@ -103,9 +95,6 @@ bool decodePacket(const char* input, RadioPacket& p) {
   strncpy(p.kind, tok[1], 4); p.kind[4] = 0;
   p.nodeId = static_cast<uint16_t>(id);
   p.bootId = boot; p.sequence = seq; p.deviceMs = ms; p.a = a; p.b = b;
-  if ((ack || ping) && (!a || !b || b > UINT16_MAX || seq == 0 || seq > 256)) return false;
-  if (ack && (!parseU32(tok[8], p.unique) || p.unique > 256 ||
-              !parseU32(tok[9], p.duplicates) || !parseU32(tok[10], p.reordered))) return false;
   if (telemetry) {
     uint32_t battery, sensorOk;
     if (!parseI32(tok[8], p.xMg) || !parseI32(tok[9], p.yMg) ||
