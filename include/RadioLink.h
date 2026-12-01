@@ -17,6 +17,7 @@ struct RadioPacket {
   uint8_t sensorOk = 0;   // TM only
   uint32_t telemetrySeq = 0;
   bool hasTelemetrySeq = false;
+  uint32_t unique = 0, duplicates = 0, reordered = 0; // Receiver totals in ACK
   int16_t rssiDbm = 0;   // Receiver metadata; zero means unavailable.
 };
 
@@ -34,7 +35,9 @@ class RadioLink {
   char buffer_[128] = {0};
   uint8_t used_ = 0;
   uint32_t invalidFrames_ = 0;
+  bool packetRssi_ = false;
   bool waitingForRssi_ = false;
+  uint8_t headerPrefix_ = 0;
   uint32_t rssiWaitMs_ = 0;
   RadioPacket pending_;
 };
