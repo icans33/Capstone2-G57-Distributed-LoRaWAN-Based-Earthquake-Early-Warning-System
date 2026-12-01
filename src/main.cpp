@@ -323,7 +323,91 @@ void doSample() {
         static_cast<unsigned long>(eventPgaMg), r.staLta);
   }
 }
+// INNER initiates one bounded run. OUTER reports receiver totals in each ACK.
+struct DiagnosticRun {
+  uint32_t session = 0, interval = 0, target = 0, sent = 0, acknowledged = 0;
+  uint32_t sentAt = 0;
+  uint16_t peer = 0;
+  bool waiting = false;
+} run;
+constexpr uint32_t ackTimeoutMs = 2000;
+RadioPacket reply;
+bool replyPending = false;
+uint32_t replyAt = 0;
+uint8_t seen[32] = {};
+uint32_t highest = 0, listenSession = 0;
+uint16_t listenPeer = 0;
+
+void reportProbe(const RadioPacket* ack, uint32_t now) {
+  char extra[200] = "\"rtt_ms\":null,\"receiver_boot\":null,\"unique_rx\":null,\"duplicates\":null,\"reordered\":null,\"rssi_dbm\":null";
+  if (ack) {
+    char rssi[8] = "null";
+    if (ack->rssiDbm) snprintf(rssi,sizeof(rssi),"%d",ack->rssiDbm);
+    snprintf(extra,sizeof(extra),"\"rtt_ms\":%lu,\"receiver_boot\":%lu,\"unique_rx\":%lu,\"duplicates\":%lu,\"reordered\":%lu,\"rssi_dbm\":%s",
+      (unsigned long)(now-run.sentAt),(unsigned long)ack->deviceMs,(unsigned long)ack->unique,
+      (unsigned long)ack->duplicates,(unsigned long)ack->reordered,rssi);
+  }
+  char line[600];
+  int n = snprintf(line,sizeof(line),
+    "{\"version\":1,\"type\":\"diagnostic\",\"role\":\"INNER\",\"node_id\":\"INNER_NODE_%u\",\"uptime_ms\":%lu,\"seq\":%lu,\"session\":%lu,\"boot\":%lu,\"peer\":%u,\"acked\":%lu,%s}\n",
+    Cfg::kNodeId,(unsigned long)now,(unsigned long)run.sent,(unsigned long)run.session,
+    (unsigned long)bootId,run.peer,(unsigned long)run.acknowledged,extra);
+  if (n > 0 && size_t(n)<sizeof(line) && !sendGatewayLine(line,n)) Serial.println("LOG,diagnostic,uart_drop");
+}
+void receiveDiagnostic(const RadioPacket& p, uint32_t now) {
+  if (p.b != Cfg::kNodeId || !Cfg::kRfTxEnabled) return;
+  if (Cfg::kInner && !strcmp(p.kind,"ACK") && run.waiting && p.nodeId == run.peer &&
+      p.bootId == bootId && p.a == run.session && p.sequence == run.sent && now-run.sentAt < ackTimeoutMs) {
+    ++run.acknowledged;
+    run.waiting = false;
+    reportProbe(&p,now);
+  }
+  if (!Cfg::kOuter || strcmp(p.kind,"PING") || p.a != listenSession || p.nodeId != listenPeer) return;
+  if (reply.a != p.a || reply.bootId != p.bootId || reply.b != p.nodeId) {
+    reply = RadioPacket{};
+    strcpy(reply.kind,"ACK");
+    reply.nodeId = Cfg::kNodeId;
+    reply.b = p.nodeId;
+    reply.a = p.a;
+    reply.bootId = p.bootId;
+    reply.deviceMs = bootId;
+    memset(seen,0,sizeof(seen));
+    highest = 0;
+  }
+  uint32_t index = p.sequence-1;
+  uint8_t mask = 1U << (index%8);
+  if (seen[index/8] & mask) ++reply.duplicates;
+  else {
+    seen[index/8] |= mask;
+    ++reply.unique;
+    if (p.sequence < highest) ++reply.reordered;
+    if (p.sequence > highest) highest = p.sequence;
+  }
+  reply.sequence = p.sequence;
+  replyPending = true;
+  replyAt = now;
+}
+void tickDiagnostics(uint32_t now) {
+  if (replyPending && now-replyAt >= ackTimeoutMs) replyPending = false;
+  if (run.waiting && now-run.sentAt >= ackTimeoutMs) {
+    run.waiting = false;
+    reportProbe(nullptr,now);
+  }
+  if (!radioOk || !Cfg::kRfTxEnabled || repeatsLeft || alerts.pending() || alerts.active(now)) return;
+  if (replyPending && radio.send(reply)) replyPending = false;
+  if (!Cfg::kInner || run.waiting || run.sent >= run.target || now-run.sentAt < run.interval) return;
+  RadioPacket ping;
+  strcpy(ping.kind,"PING");
+  ping.a = run.session; ping.b = run.peer; ping.nodeId = Cfg::kNodeId;
+  ping.bootId = bootId; ping.sequence = run.sent + 1;
+  if (radio.send(ping)) {
+    run.sentAt = now;
+    run.waiting = true;
+    ++run.sent;
+  }
+}
 void onPacket(const RadioPacket& p) {
+  if (!strcmp(p.kind,"PING") || !strcmp(p.kind,"ACK")) { receiveDiagnostic(p,millis()); return; }
   if (!Cfg::kInner) return;
   auto result = alerts.ingest(p, millis(), Cfg::kDemoCommands);
   if (strcmp(p.kind, "TM") == 0 &&
@@ -348,6 +432,34 @@ void onPacket(const RadioPacket& p) {
   }
 }
 void handleCommand(char* line) {
+  if (!strcmp(line,"diag status")) {
+    if (Cfg::kInner) Serial.printf("DIAG,session=%lu,initiator_boot=%lu,peer=%u,tx=%lu,acked=%lu,waiting=%u\n",
+      (unsigned long)run.session,(unsigned long)bootId,run.peer,(unsigned long)run.sent,
+      (unsigned long)run.acknowledged,run.waiting);
+    else Serial.printf("DIAG,session=%lu,initiator_boot=%lu,receiver_boot=%lu,peer=%lu,highest=%lu,unique=%lu,duplicates=%lu,reordered=%lu\n",
+      (unsigned long)reply.a,(unsigned long)reply.bootId,(unsigned long)bootId,(unsigned long)reply.b,
+      (unsigned long)highest,(unsigned long)reply.unique,(unsigned long)reply.duplicates,(unsigned long)reply.reordered);
+    return;
+  }
+  unsigned long sid, peer, count, interval;
+  char trailing;
+  if (Cfg::kOuter && !strcmp(line,"diag stop")) {
+    listenSession = 0; replyPending = false; return;
+  }
+  if (Cfg::kOuter && sscanf(line,"diag listen %lu %lu %c",&sid,&peer,&trailing)==2 &&
+      sid && peer && peer <= 65535) {
+    listenSession = sid; listenPeer = peer; replyPending = false;
+    Serial.println("LOG,diagnostic,listening"); return;
+  }
+  if (Cfg::kInner && !strcmp(line,"diag stop")) { run.target = run.sent; return; }
+  if (Cfg::kInner && sscanf(line,"diag %lu %lu %lu %lu %c",&sid,&peer,&count,&interval,&trailing)==4 &&
+      sid && sid != run.session && peer && peer <= 65535 && count && count <= 256 &&
+      interval >= 5000 && interval <= 3600000 && !run.waiting && run.sent >= run.target) {
+    run = DiagnosticRun{};
+    run.session = sid; run.peer = peer; run.target = count; run.interval = interval;
+    run.sentAt = millis()-interval;
+    Serial.println("LOG,diagnostic,started"); return;
+  }
   if (!strcmp(line, "help")) { printHelp(); return; }
   if (!strcmp(line, "status")) { printStatus(); return; }
   if (!strcmp(line, "reset")) {
@@ -473,5 +585,6 @@ void loop() {
         static_cast<unsigned long>(sensorErrors), static_cast<unsigned long>(battery.millivolts()),
         sensorOk, alerts.onlineCount(now, Cfg::kNodeTimeoutMs), alerts.active(now));
   }
+  tickDiagnostics(millis());
   delay(0); // yield to ESP32 scheduler without a long blocking sleep
 }
