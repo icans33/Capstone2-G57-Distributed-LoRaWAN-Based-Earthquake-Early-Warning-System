@@ -33,6 +33,10 @@ class RadioLink {
  private:
   char buffer_[128] = {0};
   uint8_t used_ = 0;
+  uint8_t headerUsed_ = 0;
+  uint8_t suffixPrefix_ = 0;
+  uint32_t lastTxMs_ = 0;
+  uint32_t txGuardMs_ = 0;
   uint32_t invalidFrames_ = 0;
   bool waitingForRssi_ = false;
   uint32_t rssiWaitMs_ = 0;

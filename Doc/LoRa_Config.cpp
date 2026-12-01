@@ -18,13 +18,6 @@ bool waitReady(uint32_t timeout = 3000) {
     return true;
 }
 
-void enterConfigMode() {
-    digitalWrite(E220_M0, HIGH);
-    digitalWrite(E220_M1, HIGH);
-    delay(50);
-    waitReady();
-}
-
 void enterNormalMode() {
     digitalWrite(E220_M0, LOW);
     digitalWrite(E220_M1, LOW);
@@ -32,89 +25,39 @@ void enterNormalMode() {
     waitReady();
 }
 
-bool writePermanentConfig(
-    uint8_t addh,
-    uint8_t addl,
-    uint8_t reg0,
-    uint8_t reg1,
-    uint8_t reg2,
-    uint8_t reg3,
-    uint8_t cryptH,
-    uint8_t cryptL
-) {
-    uint8_t cmd[] = {
-        0xC0, 0x00, 0x08,
-        addh, addl, reg0, reg1, reg2, reg3, cryptH, cryptL
-    };
-
-    while (E220.available()) E220.read();
-
-    E220.write(cmd, sizeof(cmd));
-    E220.flush();
-
-    uint32_t start = millis();
-    uint8_t resp[11];
-    int idx = 0;
-
-    while (millis() - start < 2000 && idx < 11) {
-        while (E220.available() && idx < 11) {
-            resp[idx++] = E220.read();
+// Standalone maintenance sketch. Read only. Never deploy as node firmware.
+void inspect() {
+    digitalWrite(E220_M0, HIGH);
+    digitalWrite(E220_M1, HIGH);
+    delay(50);
+    if (waitReady()) {
+        while (E220.available()) E220.read();
+        // REG0 through REG3. Exclude addressing and encryption registers.
+        const uint8_t request[] = {0xC1, 0x02, 0x04};
+        uint8_t response[7];
+        E220.write(request, sizeof(request));
+        if (E220.readBytes(response, sizeof(response)) == sizeof(response) &&
+            memcmp(response, request, sizeof(request)) == 0) {
+            Serial.printf("REG0=%02X REG1=%02X CH=%02X REG3=%02X\n",
+                          response[3], response[4], response[5], response[6]);
+        } else {
+            Serial.println("Configuration readback failed");
         }
+    } else {
+        Serial.println("AUX stayed busy entering configuration mode");
     }
-
-    Serial.print("Write response: ");
-    for (int i = 0; i < idx; i++) {
-        Serial.printf("%02X ", resp[i]);
-    }
-    Serial.println();
-
-    if (idx != sizeof(cmd)) return false;
-
-    if (resp[0] != 0xC1 ||
-        resp[1] != 0x00 ||
-        resp[2] != 0x08) {
-        return false;
-    }
-
-    for (int i = 3; i < sizeof(cmd); i++) {
-        if (resp[i] != cmd[i]) {
-            return false;
-        }
-    }
-
-    return true;
+    enterNormalMode();
 }
 
 void setup() {
     Serial.begin(115200);
-    delay(1000);
-
     pinMode(E220_M0, OUTPUT);
     pinMode(E220_M1, OUTPUT);
     pinMode(E220_AUX, INPUT);
-
     E220.begin(9600, SERIAL_8N1, E220_RX, E220_TX);
-
-    enterConfigMode();
-
-    bool ok = writePermanentConfig(
-        0x00, 0x01,   // address = 0x0001
-        0x62,         // 9600, 8N1, air rate 2.4k
-        0x00,         // 200-byte packet, no RSSI noise, 30dBm
-        0x12,         // channel
-        0x03,         // transparent mode, LBT off, WOR cycle=3
-        0x00, 0x00    // encryption key
-    );
-
-    if (ok) {
-        Serial.println("Config write success.");
-    } else {
-        Serial.println("Config write failed.");
-    }
-
-    enterNormalMode();
-    Serial.println("Entered normal mode.");
+    inspect();
 }
 
 void loop() {
+    if (Serial.read() == '?') inspect();
 }

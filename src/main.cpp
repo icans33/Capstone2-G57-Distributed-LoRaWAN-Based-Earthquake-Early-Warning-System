@@ -31,7 +31,10 @@ int csvDecimation = Cfg::kCsvDecimationDefault;
 RadioPacket repeatingEvent;
 int repeatsLeft = 0;
 uint32_t lastRetryMs = 0;
-uint32_t lastRadioTelemetry = 0, lastGatewayTelemetry = 0, gatewayTelemetrySeq = 0;
+uint32_t lastRadioTelemetry = 0, radioTelemetryInterval = Cfg::kRadioTelemetryMs;
+uint32_t lastGatewayTelemetry = 0, gatewayTelemetrySeq = 0;
+uint32_t lastTelemetryAttempt = 0;
+uint32_t radioRetryInterval = Cfg::kRadioRetryMs;
 char command[96] = {0};
 uint8_t commandLen = 0;
 
@@ -225,13 +228,14 @@ static void publishOuterTelemetry(uint32_t now) {
 }
 static void issueRadioTelemetry(uint32_t now) {
   if (!Cfg::kOuter || !radioOk || !Cfg::kRfTxEnabled || repeatsLeft > 0 ||
-      (uint32_t)(now - lastRadioTelemetry) < Cfg::kRadioTelemetryMs) return;
-  lastRadioTelemetry = now;
+      (uint32_t)(now - lastRadioTelemetry) < radioTelemetryInterval ||
+      now - lastTelemetryAttempt < 20) return;
+  lastTelemetryAttempt = now;
   RadioPacket packet;
   strncpy(packet.kind, "TM", sizeof(packet.kind) - 1);
   packet.nodeId = Cfg::kNodeId;
   packet.bootId = bootId;
-  packet.sequence = ++packetSeq;
+  packet.sequence = packetSeq + 1;
   packet.deviceMs = now;
   const bool sampleFresh = haveLatestMotion && (uint32_t)(now - latestSampleMs) < 2000;
   packet.a = sampleFresh ? clampU32(latestMotion.peakHorizontalMg) : 0;
@@ -244,6 +248,10 @@ static void issueRadioTelemetry(uint32_t now) {
   packet.hasTelemetrySeq = true;
   packet.telemetrySeq = telemetrySent + 1;
   if (radio.send(packet)) {
+    lastRadioTelemetry = now;
+    // Independent jitter keeps periodic traffic from repeatedly colliding.
+    radioTelemetryInterval = Cfg::kRadioTelemetryMs + esp_random() % 1001;
+    packetSeq = packet.sequence;
     telemetrySent = packet.telemetrySeq;
     Serial.printf("LOG,radio,telemetry_seq=%lu\n", static_cast<unsigned long>(packet.sequence));
   }
@@ -279,7 +287,8 @@ void queueEvent(const char* type, uint32_t mg, uint32_t ratio100) {
   p.a = mg; p.b = ratio100;
   repeatingEvent = p;
   repeatsLeft = Cfg::kRadioCopies;
-  lastRetryMs = millis() - Cfg::kRadioRetryMs;
+  radioRetryInterval = Cfg::kRadioRetryMs;
+  lastRetryMs = millis() - radioRetryInterval;
   Serial.printf("EVENT,TX_QUEUED,%lu,%u,%s,%lu,%lu\n", millis(), Cfg::kNodeId,
       type, static_cast<unsigned long>(p.a), static_cast<unsigned long>(p.b));
 }
@@ -422,6 +431,10 @@ void setup() {
   if (Cfg::kInner) Serial.printf("LOG,gateway_uart,tx_gpio=%d;baud=115200;format=JSONL-v1\n", Cfg::kGatewayTx);
   Serial.println("LOG,csv_header,DATA,node_id,device_ms,ax_g,ay_g,az_g,motion_mg,horizontal_mg,sta_lta,pga_proxy_mg,mmi_proxy,warm");
   lastSampleUs = micros(); lastHeartbeat = millis(); lastHealth = millis();
+  lastRadioTelemetry = millis();
+  // Separate first reports even if the two commissioned outer nodes boot together.
+  radioTelemetryInterval = Cfg::kRadioTelemetryMs +
+      (Cfg::kNodeId % 3) * 800 + esp_random() % 401;
   printHelp();
 }
 void loop() {
@@ -441,9 +454,11 @@ void loop() {
     audio.tick();
   }
   if (Cfg::kOuter) {
-    if (repeatsLeft && (uint32_t)(now-lastRetryMs) >= Cfg::kRadioRetryMs) {
+    if (repeatsLeft && (uint32_t)(now-lastRetryMs) >= radioRetryInterval) {
       if (radio.send(repeatingEvent)) {
-        --repeatsLeft; lastRetryMs = now;
+        --repeatsLeft;
+        lastRetryMs = now;
+        radioRetryInterval = Cfg::kRadioRetryMs + esp_random() % 401;
         Serial.printf("LOG,radio,sent_uart_event_seq=%lu,copies_remaining=%d\n",
            static_cast<unsigned long>(repeatingEvent.sequence), repeatsLeft);
       }
